@@ -1,0 +1,52 @@
+name: scorecard
+
+on:
+  schedule:
+    - cron: '15 13 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      shadow:
+        description: do not publish (separate state branch)
+        type: boolean
+        default: false
+
+concurrency:
+  group: forecast-${{ inputs.shadow && 'shadow' || 'prod' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  scorecard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: pub
+
+      - name: Prepare runner source
+        env:
+          SRC_DEPLOY_KEY: ${{ secrets.SRC_DEPLOY_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          SRC_REF: ${{ vars.SRC_REF || 'main' }}
+        run: |
+          set +x
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SRC_DEPLOY_KEY" > ~/.ssh/state_key
+          chmod 600 ~/.ssh/state_key
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/state_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git clone -q --depth 1 --branch "$SRC_REF" "git@github.com:${SRC_REPO}.git" src > /dev/null 2>&1
+
+      - name: Rebuild and publish scorecard (scores.json)
+        env:
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          SNP_SHADOW: ${{ (github.event_name == 'workflow_dispatch' && inputs.shadow) && '1' || '0' }}
+        run: |
+          set +x
+          bash src/runner/ci.sh scorecard
+
+      - name: Remove key
+        if: always()
+        run: rm -f ~/.ssh/state_key

@@ -1,0 +1,159 @@
+name: forecast
+
+on:
+  schedule:
+    - cron: '7 * * * *'
+    - cron: '25 */2 * * *'
+    - cron: '40 12 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: run, evolve, report or scorecard (rebuild scores.json)
+        type: choice
+        default: run
+        options: [run, evolve, report, scorecard]
+      lane:
+        description: auto, fast, slow or all
+        type: choice
+        default: auto
+        options: [auto, fast, slow, all]
+      shadow:
+        description: do not publish (separate state branch)
+        type: boolean
+        default: true
+      providers:
+        description: restrict providers (comma list, empty = lane preset)
+        type: string
+        default: ''
+  repository_dispatch:
+    types: [forecast-run, forecast-fast, forecast-slow]
+
+concurrency:
+  group: forecast-${{ inputs.shadow && 'shadow' || 'prod' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      mode: ${{ steps.set.outputs.mode }}
+    steps:
+      - id: set
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_LANE: ${{ inputs.lane }}
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          FAST='{"lane":"fast","providers_preset":"gemma,lite,vault9,duckai,qwen,deepseek,aistudio,copilot","run_budget_s":"480"}'
+          SLOW='{"lane":"slow","providers_preset":"kimi2,grok,chatgpt,zai,stepfun","run_budget_s":"900"}'
+
+          LANE="fast"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_LANE" = "all" ] || [ "$INPUT_LANE" = "slow" ] || [ "$INPUT_LANE" = "fast" ]; then
+              LANE="$INPUT_LANE"
+            fi
+          elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            if [ "$EVENT_ACTION" = "forecast-slow" ]; then
+              LANE="slow"
+            elif [ "$EVENT_ACTION" = "forecast-run" ] && [ $((10#$(date -u +%H) % 2)) -eq 1 ]; then
+              LANE="all"
+            fi
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            [ "$EVENT_SCHEDULE" = "25 */2 * * *" ] && LANE="slow"
+          fi
+
+          if [ "$LANE" = "all" ]; then
+            MATRIX="{\"include\":[$FAST,$SLOW]}"
+          elif [ "$LANE" = "slow" ]; then
+            MATRIX="{\"include\":[$SLOW]}"
+          else
+            MATRIX="{\"include\":[$FAST]}"
+          fi
+
+          MODE="run"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_MODE" ]; then
+            MODE="$INPUT_MODE"
+          elif [ "$EVENT_NAME" = "schedule" ] && [ "$EVENT_SCHEDULE" = "40 12 * * 1-5" ]; then
+            MODE="evolve"
+          fi
+
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: pub
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/llama
+          key: llama-b12803-qwen3.5-4b-v1
+
+      - name: Setup llama-cli and model
+        run: |
+          set -e
+          mkdir -p /home/runner/.cache/llama/bin
+          if [ ! -x /home/runner/.cache/llama/bin/llama-server ] || [ ! -e /home/runner/.cache/llama/bin/libllama-common.so.1 ]; then
+            curl -L --fail --retry 4 -o /tmp/llama.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b12803/llama-b12803-bin-ubuntu-x64.tar.gz
+            mkdir -p /tmp/llama_ext
+            tar -xzf /tmp/llama.tar.gz -C /tmp/llama_ext
+            find /tmp/llama_ext \( -type f -o -type l \) \( -name 'llama-cli' -o -name 'llama-server' -o -name '*.so*' \) -exec cp -a {} /home/runner/.cache/llama/bin/ \;
+            chmod +x /home/runner/.cache/llama/bin/llama-cli /home/runner/.cache/llama/bin/llama-server
+            rm -rf /tmp/llama.tar.gz /tmp/llama_ext
+          fi
+          if [ ! -s /home/runner/.cache/llama/Qwen3.5-4B-Q4_K_M.gguf ]; then
+            curl -L --fail --retry 4 -o /home/runner/.cache/llama/Qwen3.5-4B-Q4_K_M.gguf.part https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
+            mv /home/runner/.cache/llama/Qwen3.5-4B-Q4_K_M.gguf.part /home/runner/.cache/llama/Qwen3.5-4B-Q4_K_M.gguf
+          fi
+
+      - name: Prepare runner source
+        env:
+          SRC_DEPLOY_KEY: ${{ secrets.SRC_DEPLOY_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          SRC_REF: ${{ vars.SRC_REF || 'main' }}
+        run: |
+          set +x
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SRC_DEPLOY_KEY" > ~/.ssh/state_key
+          chmod 600 ~/.ssh/state_key
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/state_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git clone -q --depth 1 --branch "$SRC_REF" "git@github.com:${SRC_REPO}.git" src > /dev/null 2>&1
+
+      - name: Run (${{ matrix.lane }})
+        env:
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          WA_URL: ${{ secrets.WA_URL }}
+          WA_KEY: ${{ secrets.WA_KEY }}
+          SNP_SHADOW: ${{ (github.event_name == 'workflow_dispatch' && inputs.shadow) && '1' || '0' }}
+          SNP_PROVIDERS: ${{ github.event_name == 'workflow_dispatch' && inputs.providers != '' && inputs.providers || matrix.providers_preset }}
+          SNP_RUN_BUDGET_S: ${{ matrix.run_budget_s }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          LLAMA_CLI: /home/runner/.cache/llama/bin/llama-cli
+          LLAMA_SERVER: /home/runner/.cache/llama/bin/llama-server
+          LLAMA_MODEL: /home/runner/.cache/llama/Qwen3.5-4B-Q4_K_M.gguf
+        run: |
+          set +x
+          bash src/runner/ci.sh "$MODE"
+
+      - name: Remove key
+        if: always()
+        run: rm -f ~/.ssh/state_key
