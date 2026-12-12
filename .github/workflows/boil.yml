@@ -1,0 +1,138 @@
+name: boil-daily
+run-name: ${{ github.event.action || format('{0}-daily', inputs.asset) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset:
+        type: choice
+        options: [boil, ndx, kospi]
+        default: boil
+      model:
+        type: choice
+        options: [qwen4, qwen35-4b]
+        default: qwen4
+  repository_dispatch:
+    types: [boil-daily, ndx-daily, kospi-daily]
+
+concurrency:
+  group: daily-report-${{ github.event.action || format('{0}-daily', inputs.asset) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      REPORT_BUDGET_S: "14400"
+      MODEL: ${{ inputs.model || vars.REPORT_MODEL || 'qwen4' }}
+      ASSET: ${{ github.event.action == 'ndx-daily' && 'ndx' || github.event.action == 'kospi-daily' && 'kospi' || inputs.asset || 'boil' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          path: pub
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/llama
+          key: ${{ (inputs.model || vars.REPORT_MODEL || 'qwen4') == 'qwen35-4b' && 'llama-b12803-qwen3.5-4b-vision-v1' || 'llama-b13171-qwen4-bin-v1' }}
+
+      - name: Model and server
+        run: |
+          set -e
+          C=/home/runner/.cache/llama
+          mkdir -p "$C/bin"
+          if [ "$MODEL" = qwen35-4b ]; then
+            B=b12803
+          else
+            B=b13171
+          fi
+          if [ ! -x "$C/bin/llama-server" ] || [ ! -e "$C/bin/libllama-common.so.1" ]; then
+            curl -L --fail --retry 4 -o /tmp/llama.tar.gz "https://github.com/ggml-org/llama.cpp/releases/download/$B/llama-$B-bin-ubuntu-x64.tar.gz"
+            mkdir -p /tmp/llama_ext
+            tar -xzf /tmp/llama.tar.gz -C /tmp/llama_ext
+            find /tmp/llama_ext \( -type f -o -type l \) \( -name 'llama-cli' -o -name 'llama-server' -o -name '*.so*' \) -exec cp -a {} "$C/bin/" \;
+            chmod +x "$C/bin/llama-server"
+          fi
+          echo "LLAMA_SERVER=$C/bin/llama-server" >> "$GITHUB_ENV"
+          if [ "$MODEL" = qwen35-4b ]; then
+            for f in Qwen3.5-4B-Q4_K_M.gguf mmproj-F16.gguf; do
+              if [ ! -s "$C/$f" ]; then
+                curl -L --fail --retry 4 -o "$C/$f.part" "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/$f"
+                mv "$C/$f.part" "$C/$f"
+              fi
+            done
+            echo "LLAMA_MODEL=$C/Qwen3.5-4B-Q4_K_M.gguf" >> "$GITHUB_ENV"
+            echo "LLAMA_MMPROJ=$C/mmproj-F16.gguf" >> "$GITHUB_ENV"
+            echo "REPORT_MODEL_NAME=Qwen3.5-4B" >> "$GITHUB_ENV"
+          else
+            R=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main
+            Q=UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M
+            sudo mkdir -p /mnt/qwen4
+            sudo chown "$USER" /mnt/qwen4
+            if [ ! -s "$C/mmproj-F16.gguf" ]; then
+              curl -L --fail --retry 4 -o "$C/mmproj-F16.gguf" "$R/mmproj-F16.gguf"
+            fi
+            for n in 1 2; do
+              ( curl -L --fail --retry 6 --retry-delay 5 -C - -o "/mnt/qwen4/part$n.gguf" "$R/$Q-0000$n-of-00002.gguf" ) &
+            done
+            wait
+            mv /mnt/qwen4/part1.gguf "/mnt/qwen4/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf"
+            mv /mnt/qwen4/part2.gguf "/mnt/qwen4/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf"
+            ls -la /mnt/qwen4
+            free -g
+            echo "LLAMA_MODEL=/mnt/qwen4/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf" >> "$GITHUB_ENV"
+            echo "LLAMA_MMPROJ=$C/mmproj-F16.gguf" >> "$GITHUB_ENV"
+            echo "LLAMA_ARGS=--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU" >> "$GITHUB_ENV"
+            echo "REPORT_SAMPLER=smallquant" >> "$GITHUB_ENV"
+            echo "REPORT_MODEL_NAME=Qwen4-35B-A3B" >> "$GITHUB_ENV"
+          fi
+
+      - name: Runner source
+        env:
+          SRC_DEPLOY_KEY: ${{ secrets.SRC_DEPLOY_KEY }}
+          SRC_REPO: ${{ secrets.SRC_REPO }}
+          SRC_REF: ${{ vars.SRC_REF || 'main' }}
+        run: |
+          set +x
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SRC_DEPLOY_KEY" > ~/.ssh/state_key
+          chmod 600 ~/.ssh/state_key
+          GIT_SSH_COMMAND="ssh -i $HOME/.ssh/state_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" git clone -q --depth 1 --branch "$SRC_REF" "git@github.com:${SRC_REPO}.git" src > /dev/null 2>&1
+
+      - name: Research
+        env:
+          WA_URL: ${{ secrets.WA_URL }}
+          WA_KEY: ${{ secrets.WA_KEY }}
+          REPORT_OUT: ${{ github.workspace }}/out
+        run: REPORT_PREV="$GITHUB_WORKSPACE/pub/data/$ASSET.json" node src/runner/daily.mjs
+
+      - name: Publish
+        run: |
+          set -e
+          cd pub
+          git config user.name turtle-bot
+          git config user.email turtle-bot@users.noreply.github.com
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            mkdir -p data
+            cp "../out/$ASSET.json" "../out/${ASSET}_trace.json" data/
+            git add "data/$ASSET.json" "data/${ASSET}_trace.json"
+            git commit -q -m "$ASSET $(date -u +%FT%TZ)"
+            if git push -q origin HEAD:main; then exit 0; fi
+            sleep 20
+          done
+          exit 1
+
+      - name: Server log on failure
+        if: failure()
+        run: tail -n 60 out/llama.log || true
